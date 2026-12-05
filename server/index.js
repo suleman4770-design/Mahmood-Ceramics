@@ -8,6 +8,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
+import { getDatabase } from '@netlify/database';
+import { getStore } from '@netlify/blobs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -19,9 +21,14 @@ const PRODUCTS_FILE = path.join(DATA_DIR, 'products.json');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 const MEETINGS_FILE = path.join(DATA_DIR, 'meetings.json');
 const CLIENT_DIST = path.join(__dirname, '../client/dist');
+const isNetlifyRuntime = Boolean(process.env.NETLIFY || process.env.NETLIFY_DEV || process.env.NETLIFY_DB_URL || process.env.NETLIFY_SITE_ID);
+const db = isNetlifyRuntime ? getDatabase() : null;
+const uploadStore = isNetlifyRuntime ? getStore('mahmood-ceramics-uploads') : null;
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
-fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+if (!isNetlifyRuntime) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+}
 
 app.use(helmet({
   crossOriginResourcePolicy: { policy: 'cross-origin' },
@@ -43,6 +50,7 @@ app.use(helmet({
 const GZIP_TYPES = { '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.html': 'text/html; charset=utf-8', '.svg': 'image/svg+xml', '.json': 'application/json; charset=utf-8', '.gltf': 'model/gltf+json', '.txt': 'text/plain; charset=utf-8' };
 const gzipCache = new Map();
 function serveGzipped(req, res, next) {
+  if (isNetlifyRuntime) return next();
   if (req.method !== 'GET' || !/\bgzip\b/.test(req.headers['accept-encoding'] || '')) return next();
   const ext = path.extname(req.path).toLowerCase();
   const type = GZIP_TYPES[ext];
@@ -72,7 +80,23 @@ function serveGzipped(req, res, next) {
 }
 app.use(serveGzipped);
 app.use(express.json({ limit: '2mb' }));
-app.use('/uploads', express.static(UPLOAD_DIR, { maxAge: '7d' }));
+if (!isNetlifyRuntime) app.use('/uploads', express.static(UPLOAD_DIR, { maxAge: '7d' }));
+
+if (isNetlifyRuntime) {
+  app.get('/uploads/:filename', async (req, res, next) => {
+    try {
+      const filename = path.basename(String(req.params.filename || ''));
+      if (!/^[a-zA-Z0-9._-]+$/.test(filename)) return res.status(400).end();
+      const entry = await uploadStore.getWithMetadata(filename, { type: 'arrayBuffer' });
+      if (!entry) return res.status(404).end();
+      const extension = path.extname(filename).toLowerCase();
+      const types = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.avif': 'image/avif', '.gif': 'image/gif', '.svg': 'image/svg+xml', '.glb': 'model/gltf-binary', '.gltf': 'model/gltf+json' };
+      res.setHeader('Content-Type', entry.metadata?.contentType || types[extension] || 'application/octet-stream');
+      res.setHeader('Cache-Control', 'public, max-age=604800');
+      res.send(Buffer.from(entry.data));
+    } catch (error) { next(error); }
+  });
+}
 
 const revokedTokens = new Set();
 const adminPassword = process.env.ADMIN_PASSWORD || 'local-demo-password';
@@ -103,24 +127,41 @@ function sanitizeProduct(product) {
     .slice(0, 8);
   return clean;
 }
-function readProducts() {
+async function readProducts() {
+  if (isNetlifyRuntime) {
+    const rows = await db.sql`SELECT id, data FROM products ORDER BY sort_order DESC, id ASC`;
+    return rows.map(row => ({ ...sanitizeProduct(row.data), id: row.id }));
+  }
   const products = readJson(PRODUCTS_FILE, []);
   return Array.isArray(products) ? products.map(product => ({ ...sanitizeProduct(product), id: product.id })) : [];
 }
-function migrateProductData() {
-  const stored = readJson(PRODUCTS_FILE, []);
-  if (!Array.isArray(stored)) return;
-  const cleaned = readProducts();
-  if (JSON.stringify(stored) !== JSON.stringify(cleaned)) writeJson(PRODUCTS_FILE, cleaned);
-}
-migrateProductData();
-if (!fs.existsSync(MEETINGS_FILE)) writeJson(MEETINGS_FILE, []);
 
-const MEETING_STATUSES = ['Pending', 'Confirmed', 'Rescheduled', 'Completed', 'Cancelled'];
-function readMeetings() {
+async function readSettings() {
+  if (isNetlifyRuntime) {
+    const rows = await db.sql`SELECT data FROM site_settings WHERE id = 1 LIMIT 1`;
+    return rows[0]?.data || {};
+  }
+  return readJson(SETTINGS_FILE, {});
+}
+
+async function writeSettings(settings) {
+  if (isNetlifyRuntime) {
+    await db.sql`INSERT INTO site_settings (id, data) VALUES (1, ${JSON.stringify(settings)}::jsonb) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data`;
+    return;
+  }
+  writeJson(SETTINGS_FILE, settings);
+}
+
+async function readMeetings() {
+  if (isNetlifyRuntime) {
+    const rows = await db.sql`SELECT data FROM meetings ORDER BY created_at DESC`;
+    return rows.map(row => row.data);
+  }
   const meetings = readJson(MEETINGS_FILE, []);
   return Array.isArray(meetings) ? meetings : [];
 }
+
+const MEETING_STATUSES = ['Pending', 'Confirmed', 'Rescheduled', 'Completed', 'Cancelled'];
 function publicMeeting(meeting) {
   return {
     trackingId: meeting.trackingId,
@@ -177,7 +218,7 @@ function requireAdmin(req, res, next) {
   }
 }
 
-const storage = multer.diskStorage({
+const storage = isNetlifyRuntime ? multer.memoryStorage() : multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, UPLOAD_DIR),
   filename: (_req, file, cb) => {
     const extension = path.extname(file.originalname).toLowerCase().replace(/[^.a-z0-9]/g, '') || '.jpg';
@@ -192,7 +233,7 @@ const upload = multer({
     cb(null, true);
   }
 });
-const modelStorage = multer.diskStorage({
+const modelStorage = isNetlifyRuntime ? multer.memoryStorage() : multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, UPLOAD_DIR),
   filename: (_req, file, cb) => {
     const extension = path.extname(file.originalname).toLowerCase() === '.gltf' ? '.gltf' : '.glb';
@@ -209,8 +250,16 @@ const uploadModel = multer({
   }
 });
 
+async function persistUploadedFile(file, prefix) {
+  if (!isNetlifyRuntime) return file.filename;
+  const extension = path.extname(file.originalname).toLowerCase().replace(/[^.a-z0-9]/g, '') || (prefix === 'model' ? '.glb' : '.jpg');
+  const filename = `${prefix}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${extension}`;
+  await uploadStore.set(filename, file.buffer, { metadata: { contentType: file.mimetype } });
+  return filename;
+}
+
 app.get('/api/health', (_req, res) => res.json({ ok: true, service: 'forma-store-api' }));
-app.post('/api/meetings', (req, res) => {
+app.post('/api/meetings', async (req, res) => {
   const name = String(req.body?.name || '').trim().slice(0, 80);
   const phone = String(req.body?.phone || '').trim().slice(0, 40);
   const meetingType = String(req.body?.meetingType || '').trim().slice(0, 80);
@@ -218,46 +267,51 @@ app.post('/api/meetings', (req, res) => {
   const time = String(req.body?.time || '').trim().slice(0, 30);
   const notes = String(req.body?.notes || '').trim().slice(0, 1200);
   const parsedDate = new Date(`${date}T00:00:00Z`);
-  const validDate = /^\d{4}-\d{2}-\d{2}$/.test(date) && !Number.isNaN(parsedDate.getTime()) && parsedDate.toISOString().slice(0, 10) === date;
-  const validPhone = phone.replace(/\D/g, '').length >= 7;
+  const validDate = /^\\d{4}-\\d{2}-\\d{2}$/.test(date) && !Number.isNaN(parsedDate.getTime()) && parsedDate.toISOString().slice(0, 10) === date;
+  const validPhone = phone.replace(/\\D/g, '').length >= 7;
 
   if (!name || !validPhone || !meetingType || !validDate || !time) {
     return res.status(400).json({ error: 'Please provide a valid name, phone number, meeting type, date and time.' });
   }
 
-  const meetings = readMeetings();
-  let trackingId;
-  do {
-    trackingId = `MC-${crypto.randomBytes(8).toString('hex').toUpperCase()}`;
-  } while (meetings.some(meeting => meeting.trackingId === trackingId));
-
+  const trackingId = `MC-${crypto.randomBytes(8).toString('hex').toUpperCase()}`;
   const now = new Date().toISOString();
   const meeting = {
     id: crypto.randomUUID(), trackingId, name, phone, meetingType, date, time, notes,
     status: 'Pending', createdAt: now, updatedAt: now,
     statusHistory: [{ status: 'Pending', updatedAt: now }]
   };
-  meetings.unshift(meeting);
-  writeJson(MEETINGS_FILE, meetings);
+  if (isNetlifyRuntime) {
+    await db.sql`INSERT INTO meetings (id, tracking_id, created_at, data) VALUES (${meeting.id}, ${trackingId}, ${now}, ${JSON.stringify(meeting)}::jsonb)`;
+  } else {
+    const meetings = readJson(MEETINGS_FILE, []);
+    meetings.unshift(meeting);
+    writeJson(MEETINGS_FILE, meetings);
+  }
   res.status(201).json({ meeting: publicMeeting(meeting) });
 });
 
-app.get('/api/meetings/:trackingId', (req, res) => {
+app.get('/api/meetings/:trackingId', async (req, res) => {
   const trackingId = String(req.params.trackingId || '').trim().toUpperCase();
   res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-  const meeting = readMeetings().find(item => item.trackingId === trackingId);
+  let meeting;
+  if (isNetlifyRuntime) {
+    const rows = await db.sql`SELECT data FROM meetings WHERE tracking_id = ${trackingId} LIMIT 1`;
+    meeting = rows[0]?.data;
+  } else {
+    meeting = readJson(MEETINGS_FILE, []).find(item => item.trackingId === trackingId);
+  }
   if (!meeting) return res.status(404).json({ error: 'We could not find a meeting with that tracking code. Please check the code and try again.' });
   res.json({ meeting: publicMeeting(meeting) });
 });
 
-app.get('/api/products', (_req, res) => {
+app.get('/api/products', async (_req, res) => {
   res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-  res.json({ products: readProducts() });
+  res.json({ products: await readProducts() });
 });
-app.get('/api/settings', (_req, res) => {
+app.get('/api/settings', async (_req, res) => {
   res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-  const settings = readJson(SETTINGS_FILE, {});
-  // Public storefront content only. Never expose admin credentials or session data here.
+  const settings = await readSettings();
   res.json({
     brandName: settings.brandName || '',
     logoUrl: settings.logoUrl || '',
@@ -292,33 +346,40 @@ app.post('/api/admin/logout', requireAdmin, (req, res) => {
   if (req.adminClaims?.jti) revokedTokens.add(req.adminClaims.jti);
   res.json({ ok: true });
 });
-app.get('/api/admin/meetings', requireAdmin, (_req, res) => {
+app.get('/api/admin/meetings', requireAdmin, async (_req, res) => {
   res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-  res.json({ meetings: readMeetings() });
+  res.json({ meetings: await readMeetings() });
 });
 
-app.patch('/api/admin/meetings/:id/status', requireAdmin, (req, res) => {
+app.patch('/api/admin/meetings/:id/status', requireAdmin, async (req, res) => {
   const status = String(req.body?.status || '').trim();
   if (!MEETING_STATUSES.includes(status)) {
     return res.status(400).json({ error: `Choose a valid status: ${MEETING_STATUSES.join(', ')}.` });
   }
-  const meetings = readMeetings();
-  const index = meetings.findIndex(meeting => meeting.id === req.params.id);
-  if (index < 0) return res.status(404).json({ error: 'Meeting request not found.' });
+  const meetings = await readMeetings();
+  const meeting = meetings.find(item => item.id === req.params.id);
+  if (!meeting) return res.status(404).json({ error: 'Meeting request not found.' });
   const now = new Date().toISOString();
-  meetings[index] = {
-    ...meetings[index],
+  const updated = {
+    ...meeting,
     status,
     updatedAt: now,
-    statusHistory: [...(Array.isArray(meetings[index].statusHistory) ? meetings[index].statusHistory : []), { status, updatedAt: now }]
+    statusHistory: [...(Array.isArray(meeting.statusHistory) ? meeting.statusHistory : []), { status, updatedAt: now }]
   };
-  writeJson(MEETINGS_FILE, meetings);
-  res.json({ meeting: meetings[index] });
+  if (isNetlifyRuntime) {
+    await db.sql`UPDATE meetings SET data = ${JSON.stringify(updated)}::jsonb WHERE id = ${req.params.id}`;
+  } else {
+    const all = readJson(MEETINGS_FILE, []);
+    const index = all.findIndex(item => item.id === req.params.id);
+    all[index] = updated;
+    writeJson(MEETINGS_FILE, all);
+  }
+  res.json({ meeting: updated });
 });
 
-app.get('/api/admin/settings', requireAdmin, (_req, res) => res.json(readJson(SETTINGS_FILE, {})));
-app.put('/api/admin/settings', requireAdmin, (req, res) => {
-  const current = readJson(SETTINGS_FILE, {});
+app.get('/api/admin/settings', requireAdmin, async (_req, res) => res.json(await readSettings()));
+app.put('/api/admin/settings', requireAdmin, async (req, res) => {
+  const current = await readSettings();
   const limits = {
     brandName: 40, logoUrl: 300, whatsappNumber: 20, announcementText: 140,
     heroTitle: 120, heroDescription: 320, storyTitle: 120,
@@ -327,56 +388,70 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
   const settings = { ...current };
   for (const [key, maxLength] of Object.entries(limits)) {
     const value = String(req.body?.[key] ?? current[key] ?? '').trim().slice(0, maxLength);
-    settings[key] = key === 'whatsappNumber' ? value.replace(/\D/g, '') : value;
+    settings[key] = key === 'whatsappNumber' ? value.replace(/\\D/g, '') : value;
   }
-  if (req.body?.heroSlides !== undefined) {
-    settings.heroSlides = sanitizeHeroSlides(req.body.heroSlides);
-  }
+  if (req.body?.heroSlides !== undefined) settings.heroSlides = sanitizeHeroSlides(req.body.heroSlides);
   const required = ['brandName', 'announcementText', 'heroTitle', 'heroDescription', 'storyTitle', 'storyText', 'contactEmail', 'seoTitle', 'seoDescription'];
   if (required.some(key => !settings[key])) return res.status(400).json({ error: 'Please complete the required website and SEO settings.' });
-  writeJson(SETTINGS_FILE, settings);
+  await writeSettings(settings);
   res.json({ settings });
 });
 
-app.post('/api/admin/upload', requireAdmin, upload.single('image'), (req, res) => {
+app.post('/api/admin/upload', requireAdmin, upload.single('image'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'Please choose an image to upload.' });
-  res.status(201).json({ url: `/uploads/${req.file.filename}` });
+  const filename = await persistUploadedFile(req.file, 'product');
+  res.status(201).json({ url: `/uploads/${filename}` });
 });
 
-app.post('/api/admin/upload-model', requireAdmin, uploadModel.single('model'), (req, res) => {
+app.post('/api/admin/upload-model', requireAdmin, uploadModel.single('model'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'Please choose a .glb or .gltf 3D model to upload.' });
-  res.status(201).json({ url: `/uploads/${req.file.filename}` });
+  const filename = await persistUploadedFile(req.file, 'model');
+  res.status(201).json({ url: `/uploads/${filename}` });
 });
 
-app.post('/api/admin/products', requireAdmin, (req, res) => {
+app.post('/api/admin/products', requireAdmin, async (req, res) => {
   if (!validProduct(req.body)) return res.status(400).json({ error: 'Please complete the required product fields.' });
-  const products = readProducts();
   const product = { ...sanitizeProduct(req.body), id: `p-${crypto.randomBytes(6).toString('hex')}` };
-  products.unshift(product);
-  writeJson(PRODUCTS_FILE, products);
-  res.status(201).json({ product, products });
+  if (isNetlifyRuntime) {
+    await db.sql`INSERT INTO products (id, sort_order, data) VALUES (${product.id}, ${Date.now()}, ${JSON.stringify(product)}::jsonb)`;
+  } else {
+    const products = await readProducts();
+    products.unshift(product);
+    writeJson(PRODUCTS_FILE, products);
+  }
+  res.status(201).json({ product, products: await readProducts() });
 });
 
-app.put('/api/admin/products/:id', requireAdmin, (req, res) => {
+app.put('/api/admin/products/:id', requireAdmin, async (req, res) => {
   if (!validProduct(req.body)) return res.status(400).json({ error: 'Please complete the required product fields.' });
-  const products = readProducts();
-  const index = products.findIndex(item => item.id === req.params.id);
-  if (index < 0) return res.status(404).json({ error: 'Product not found.' });
-  products[index] = { ...sanitizeProduct(req.body), id: req.params.id };
-  writeJson(PRODUCTS_FILE, products);
-  res.json({ product: products[index], products });
+  const product = { ...sanitizeProduct(req.body), id: req.params.id };
+  if (isNetlifyRuntime) {
+    const rows = await db.sql`UPDATE products SET data = ${JSON.stringify(product)}::jsonb WHERE id = ${req.params.id} RETURNING id`;
+    if (!rows.length) return res.status(404).json({ error: 'Product not found.' });
+  } else {
+    const products = await readProducts();
+    const index = products.findIndex(item => item.id === req.params.id);
+    if (index < 0) return res.status(404).json({ error: 'Product not found.' });
+    products[index] = product;
+    writeJson(PRODUCTS_FILE, products);
+  }
+  res.json({ product, products: await readProducts() });
 });
 
-app.delete('/api/admin/products/:id', requireAdmin, (req, res) => {
-  const products = readProducts().filter(item => item.id !== req.params.id);
-  writeJson(PRODUCTS_FILE, products);
-  res.json({ products });
+app.delete('/api/admin/products/:id', requireAdmin, async (req, res) => {
+  if (isNetlifyRuntime) {
+    await db.sql`DELETE FROM products WHERE id = ${req.params.id}`;
+  } else {
+    const products = (await readProducts()).filter(item => item.id !== req.params.id);
+    writeJson(PRODUCTS_FILE, products);
+  }
+  res.json({ products: await readProducts() });
 });
 
 // Demo knowledge replies. Replace this route with your chosen AI provider to enable a real AI assistant.
-app.post('/api/chat', (req, res) => {
+app.post('/api/chat', async (req, res) => {
   const question = String(req.body?.question || '').toLowerCase().trim();
-  const products = readProducts();
+  const products = await readProducts();
   let answer;
   if (/product|cup|mug|teaware|tea|catalog|collection/.test(question)) {
     const names = products.slice(0, 5).map(item => `${item.name} (${item.category})`).join(', ');
