@@ -1,0 +1,24 @@
+{
+  "brandName": "Mahmood Ceramics",
+  "whatsappNumber": "923477046025",
+  "announcementText": "Small-batch pieces · Made with intention · Designed for everyday",
+  "heroTitle": "Everyday objects. Made to be kept.",
+  "heroDescription": "Thoughtful ceramic pieces that bring a little more intention to your everyday moments.",
+  "storyTitle": "Good things take a little time.",
+  "storyText": "We believe the objects we reach for every day deserve thought. Our studio brings together honest materials, quiet forms and a love for the rituals that make a place feel like home.",
+  "contactEmail": "Suleman@gmail.com",
+  "seoTitle": "Mahmood Ceramics— Everyday objects, made to be kept",
+  "seoDescription": "Thoughtful ceramic cups, mugs and teaware made for everyday rituals.",
+  "logoUrl": "/uploads/product-1796286056752-0cfe1886.jpg",
+  "heroSlides": [
+    {
+      "eyebrow": "Crafted for everyday rituals",
+      "title": "A little warmth, in every little thing",
+      "body": "Thoughtful ceramic pieces with soft silhouettes, tactile finishes, and a place in the moments you return to.",
+      "cta": "Explore the collection",
+      "note": "Made to be held",
+      "model": "/uploads/model-1796287409769-17b7a181.glb",
+      "image": "/uploads/product-1796287008228-8f1ca567.webp"
+    }
+  ]
+}
