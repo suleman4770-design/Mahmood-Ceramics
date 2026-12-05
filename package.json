@@ -2,8 +2,13 @@
   "name": "forma-store",
   "private": true,
   "version": "1.0.0",
-  "workspaces": ["client", "server"],
-  "engines": { "node": ">=20.19.0" },
+  "workspaces": [
+    "client",
+    "server"
+  ],
+  "engines": {
+    "node": ">=20.19.0"
+  },
   "scripts": {
     "dev": "concurrently -k \"npm:dev:server\" \"npm:dev:client\"",
     "dev:client": "npm run dev --workspace client",
@@ -13,5 +18,9 @@
   },
   "devDependencies": {
     "concurrently": "^9.2.1"
+  },
+  "dependencies": {
+    "@netlify/blobs": "latest",
+    "@netlify/database": "latest"
   }
 }
